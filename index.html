@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <!-- 核心修改：禁止用户缩放，防止移动端误触 -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>AI Digit Recognizer</title>
+    <!-- 确保 tf.min.js 在同级目录下 -->
+    <script src="./tf.min.js"></script>
+    <style>
+      /* 改成了英伟达绿配色，呼应你的 PPT */
+      :root {
+        --bg: #000000;
+        --card: #111;
+        --accent: #76b900;
+        --text: #fff;
+      }
+      body {
+        /* 使用系统安全字体，无需联网加载 Google Fonts */
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        min-height: 100vh;
+        margin: 0;
+        padding: 20px;
+        touch-action: none; /* 全局禁止默认触摸行为 */
+      }
+      .container {
+        width: 100%;
+        max-width: 360px;
+        text-align: center;
+      }
+      h3 {
+        margin-bottom: 1rem;
+        color: var(--accent);
+        letter-spacing: 1px;
+      }
+
+      /* 画布容器 */
+      .canvas-wrapper {
+        position: relative;
+        border: 2px solid #333;
+        border-radius: 12px;
+        overflow: hidden;
+        background: #000;
+        box-shadow: 0 0 20px rgba(118, 185, 0, 0.2);
+        touch-action: none; /* 关键：防止手机滚动 */
+      }
+
+      /* 提示文字 */
+      .hint {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        color: #444;
+        pointer-events: none;
+        font-size: 14px;
+      }
+
+      canvas {
+        display: block;
+        width: 100%;
+        touch-action: none;
+      }
+
+      .controls {
+        margin-top: 1.5rem;
+        display: flex;
+        gap: 12px;
+        justify-content: center;
+      }
+      button {
+        background: #222;
+        color: white;
+        border: 1px solid #444;
+        padding: 12px 24px;
+        border-radius: 8px;
+        font-weight: 600;
+        cursor: pointer;
+        font-size: 14px;
+      }
+      button:active {
+        transform: scale(0.98);
+      }
+      button.primary {
+        background: var(--accent);
+        color: #000;
+        border: none;
+      }
+
+      #prediction-card {
+        margin-top: 1.5rem;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        background: #1a1a1a;
+        padding: 1rem 1.5rem;
+        border-radius: 12px;
+        border: 1px solid #333;
+      }
+      .big-digit {
+        font-size: 3.5rem;
+        font-weight: 700;
+        color: var(--accent);
+        line-height: 1;
+      }
+      .info-col {
+        text-align: left;
+      }
+      .progress-bg {
+        height: 6px;
+        background: #333;
+        border-radius: 3px;
+        width: 100px;
+        margin-top: 8px;
+      }
+      .progress-fill {
+        height: 100%;
+        background: var(--accent);
+        width: 0%;
+        transition: width 0.2s;
+        border-radius: 3px;
+      }
+
+      .debug-area {
+        margin-top: 20px;
+        opacity: 0.6;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+      }
+      .debug-label {
+        font-size: 10px;
+        color: #666;
+        margin-bottom: 5px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="container">
+      <h3>AI Digit Recognizer</h3>
+
+      <div class="canvas-wrapper">
+        <div class="hint" id="hint-text">Draw a Digit (0-9) Here</div>
+        <!-- 宽高设为 280，但在 CSS 里自适应 -->
+        <canvas id="draw" width="280" height="280"></canvas>
+      </div>
+
+      <div class="controls">
+        <button onclick="clearCanvas()">Clear</button>
+        <button class="primary" id="status-btn" disabled>Loading Model...</button>
+      </div>
+
+      <div id="prediction-card">
+        <div class="info-col">
+          <div style="color: #888; font-size: 12px">PREDICTION</div>
+          <div id="prob-text" style="font-size: 12px; color: #fff; margin-top: 4px">Confidence: 0%</div>
+          <div class="progress-bg"><div id="prob-fill" class="progress-fill"></div></div>
+        </div>
+        <div class="big-digit" id="result">-</div>
+      </div>
+
+      <div class="debug-area">
+        <div class="debug-label">AI VISION (28x28 INPUT)</div>
+        <canvas id="preview" width="28" height="28" style="border: 1px solid #333; width: 56px; height: 56px; image-rendering: pixelated"></canvas>
+      </div>
+    </div>
+
+    <script>
+      const canvas = document.getElementById("draw");
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      const hint = document.getElementById("hint-text");
+      let drawing = false;
+      let model;
+      let hasDrawn = false;
+
+      // 1. 初始化画布
+      function initCanvas() {
+        ctx.fillStyle = "black";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.strokeStyle = "white";
+        ctx.lineWidth = 20; // 稍微调细一点点，防止糊成一团
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        hasDrawn = false;
+        hint.style.display = "block";
+      }
+      initCanvas();
+
+      // 2. 交互逻辑 (兼容移动端)
+      const getPos = (e) => {
+        const rect = canvas.getBoundingClientRect();
+        // 处理移动端 Touch 事件
+        const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+        const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+        // 计算缩放比例 (因为 CSS 宽度可能不是 280)
+        const scaleX = canvas.width / rect.width;
+        const scaleY = canvas.height / rect.height;
+        return [(clientX - rect.left) * scaleX, (clientY - rect.top) * scaleY];
+      };
+
+      const startDraw = (e) => {
+        if (e.cancelable) e.preventDefault(); // 关键：防止滚动
+        drawing = true;
+        hint.style.display = "none";
+        hasDrawn = true;
+        ctx.beginPath();
+        draw(e);
+      };
+
+      const endDraw = (e) => {
+        if (e.cancelable) e.preventDefault();
+        drawing = false;
+        if (model && hasDrawn) predict();
+      };
+
+      function draw(e) {
+        if (!drawing) return;
+        if (e.cancelable) e.preventDefault(); // 关键：防止滚动
+
+        const [x, y] = getPos(e);
+        ctx.lineTo(x, y);
+        ctx.stroke();
+        ctx.beginPath(); // 修复笔触断裂问题
+        ctx.moveTo(x, y);
+      }
+
+      // 绑定事件
+      canvas.addEventListener("mousedown", startDraw);
+      canvas.addEventListener("mousemove", draw);
+      window.addEventListener("mouseup", endDraw);
+
+      // 移动端事件 (Passive: false 是为了允许 preventDefault)
+      canvas.addEventListener("touchstart", startDraw, { passive: false });
+      canvas.addEventListener("touchmove", draw, { passive: false });
+      canvas.addEventListener("touchend", endDraw);
+
+      function clearCanvas() {
+        initCanvas();
+        document.getElementById("result").innerText = "-";
+        document.getElementById("prob-fill").style.width = "0%";
+        document.getElementById("prob-text").innerText = "Confidence: 0%";
+        const pCtx = document.getElementById("preview").getContext("2d");
+        pCtx.fillStyle = "black";
+        pCtx.fillRect(0, 0, 28, 28);
+      }
+
+      // 3. 模型加载
+      async function loadModel() {
+        try {
+          // 确保 model.json 和 .bin 文件在同一目录
+          model = await tf.loadLayersModel("model.json");
+
+          // 预热模型 (Warmup) - 随便跑一次，让第一次识别不卡顿
+          const zeros = tf.zeros([1, 28, 28, 1]);
+          model.predict(zeros).dispose();
+          zeros.dispose();
+
+          const btn = document.getElementById("status-btn");
+          btn.innerText = "Model Ready";
+          btn.style.background = "#76B900"; // Nvidia Green
+          btn.style.color = "#000";
+        } catch (e) {
+          console.error("Load Error:", e);
+          document.getElementById("status-btn").innerText = "Error Loading Model";
+          document.getElementById("status-btn").style.background = "#ef4444";
+        }
+      }
+      loadModel();
+
+      // 4. 核心识别逻辑
+      async function predict() {
+        if (!model) return;
+
+        const prediction = tf.tidy(() => {
+          let img = tf.browser.fromPixels(canvas, 1);
+
+          // 移除硬阈值过滤，保留抗锯齿边缘，对模型更友好
+          // img = img.where(img.greater(tf.scalar(80)), img, tf.zerosLike(img));
+
+          // 1. Resize 到 20x20
+          const resized = tf.image.resizeBilinear(img, [20, 20]);
+
+          // 2. Pad 到 28x28 (上下左右各加 4px)
+          const padded = resized.pad([
+            [4, 4],
+            [4, 4],
+            [0, 0],
+          ]);
+
+          // 3. 归一化 (0-255 -> 0-1)
+          const normalized = padded.toFloat().div(255.0);
+
+          // 4. 增加 Batch 维度 (1, 28, 28, 1)
+          const batched = normalized.expandDims(0);
+
+          return model.predict(batched);
+        });
+
+        const values = await prediction.data();
+        const maxVal = Math.max(...values);
+        const maxIndex = values.indexOf(maxVal);
+
+        // 更新 UI
+        document.getElementById("result").innerText = maxIndex;
+        document.getElementById("prob-text").innerText = `Confidence: ${(maxVal * 100).toFixed(1)}%`;
+        document.getElementById("prob-fill").style.width = `${maxVal * 100}%`;
+
+        // 更新调试视图
+        const debugTensor = tf.tidy(() => {
+          let img = tf.browser.fromPixels(canvas, 1);
+          let resized = tf.image.resizeBilinear(img, [20, 20]);
+          return resized
+            .pad([
+              [4, 4],
+              [4, 4],
+              [0, 0],
+            ])
+            .div(255.0);
+        });
+        await tf.browser.toPixels(debugTensor, document.getElementById("preview"));
+
+        // 清理内存
+        prediction.dispose();
+        debugTensor.dispose();
+      }
+    </script>
+  </body>
+</html>
